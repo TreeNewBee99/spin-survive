@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>指尖旋转</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #0a0a14;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-user-select: none;
+    user-select: none;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  body {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex-direction: column;
+  }
+  #game-wrap {
+    position: relative;
+    width: min(90vmin, 420px);
+    height: min(90vmin, 420px);
+  }
+  canvas {
+    display: block;
+    width: 100%; height: 100%;
+    border-radius: 16px;
+    cursor: pointer;
+  }
+  #hint {
+    color: #ffffff44;
+    font-size: 12px;
+    margin-top: 12px;
+    letter-spacing: 2px;
+  }
+</style>
+</head>
+<body>
+
+<div id="game-wrap">
+  <canvas id="c"></canvas>
+</div>
+<div id="hint">空格键 或 点击屏幕</div>
+
+<script>
+(function() {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const wrap = document.getElementById('game-wrap');
+
+  // ── 高清渲染 ──
+  const LOGIC = 400;
+  let dpr, scale;
+
+  function resize() {
+    const size = Math.min(window.innerWidth * 0.9, window.innerHeight * 0.7, 420);
+    wrap.style.width = size + 'px';
+    wrap.style.height = size + 'px';
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = LOGIC * dpr;
+    canvas.height = LOGIC * dpr;
+    scale = LOGIC / size;
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  // ── 音效 ──
+  let audioCtx = null;
+  function initAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  function playBeep(freq, dur, type, vol, glideTo) {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type || 'square';
+    osc.frequency.setValueAtTime(freq, t);
+    if (glideTo) osc.frequency.linearRampToValueAtTime(glideTo, t + dur);
+    gain.gain.setValueAtTime((vol || 0.08), t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(t);
+    osc.stop(t + dur);
+  }
+  function sfxJump()   { playBeep(600, 0.08, 'square', 0.06); }
+  function sfxPerfect() { playBeep(800, 0.06, 'square', 0.07); setTimeout(() => playBeep(1000, 0.06, 'square', 0.07), 60); }
+  function sfxDie()    { playBeep(120, 0.35, 'sawtooth', 0.10, 40); }
+  function sfxWarn()   { playBeep(200, 0.12, 'triangle', 0.05); }
+
+  // ── 游戏状态 ──
+  const STATE = { MENU: 'menu', PLAY: 'play', DEAD: 'dead' };
+  let state = STATE.MENU;
+  let score = 0;
+  let best = parseInt(localStorage.getItem('spinSurviveBest')) || 0;
+  let combo = 0;
+
+  // ── 轨道参数 ──
+  const CX = LOGIC / 2;       // 圆心 X
+  const CY = LOGIC / 2;       // 圆心 Y
+  const ORBIT_R = 145;        // 轨道半径
+  const SAFE_R = 17;          // 安全区视觉半径
+  const BALL_R = 11;          // 小球半径
+  const BLADE_LEN = ORBIT_R + 6;  // 刀片长度（略超出轨道）
+  const BLADE_W = 18;         // 刀片在安全区位置的宽度
+  const COLLIDE_HALF = (BLADE_W / 2 + BALL_R); // 碰撞半宽(px) → 转弧度
+  const COLLIDE_ANGLE = COLLIDE_HALF / ORBIT_R; // 碰撞角度阈值(弧度)
+
+  // ── 安全区角度（顺时针：右→下→左→上）─
+  const SAFE_ANGLES = [0, Math.PI / 2, Math.PI, Math.PI * 1.5]; // 0°右 90°下 180°左 270°上
+  let safeIndex = 3; // 从顶部(270°)开始
+
+  // ── 刀片 ──
+  let bladeAngle = 0;
+  let bladeSpeed = Math.PI * 0.85; // 初始转速(rad/s)，约0.425圈/秒
+  let bladeCount = 1;              // 刀片数量
+
+  // ── 停留计时器 ──
+  let stayTime = 0;
+  let stayMax = 2.6;  // 初始2.6秒
+
+  // ── 跳跃动画 ──
+  let jumpT = 1;        // 0~1，1=不在跳跃中
+  let jumpFrom = 0;
+  let jumpTo = 0;
+  const JUMP_DUR = 0.14; // 跳跃时长(秒)
+
+  // ── 粒子 ──
+  let particles = [];
+
+  // ── 屏幕震动 ──
+  let shakeAmount = 0;
+  let shakeDur = 0;
+
+  // ── 闪烁文字 ──
+  let floatingTexts = []; // {x, y, text, life, color}
+
+  // ── 辅助函数 ──
+  function safePos(index) {
+    const a = SAFE_ANGLES[index];
+    return { x: CX + ORBIT_R * Math.cos(a), y: CY + ORBIT_R * Math.sin(a) };
+  }
+  function normAngle(a) {
+    a = a % (Math.PI * 2);
+    if (a < 0) a += Math.PI * 2;
+    return a;
+  }
+  function angleDist(a, b) {
+    let d = normAngle(a) - normAngle(b);
+    if (d > Math.PI) d -= Math.PI * 2;
+    if (d < -Math.PI) d += Math.PI * 2;
+    return Math.abs(d);
+  }
+
+  // ── 粒子 ──
+  function spawnParticles(x, y, count, color, speed) {
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = speed * (0.4 + Math.random() * 0.6);
+      particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        life: 0.35 + Math.random() * 0.45,
+        maxLife: 0.35 + Math.random() * 0.45,
+        color,
+        r: 1.2 + Math.random() * 2.5,
+      });
+    }
+  }
+
+  function spawnFloatingText(x, y, text, color) {
+    floatingTexts.push({ x, y, text, life: 0.9, maxLife: 0.9, color });
+  }
+
+  // ── 跳跃 ──
+  function jump() {
+    if (state !== STATE.PLAY) return;
+    if (jumpT < 1) return;
+
+    jumpFrom = safeIndex;
+    jumpTo = (safeIndex + 1) % 4;
+    jumpT = 0;
+
+    sfxJump();
+    const from = safePos(jumpFrom);
+    spawnParticles(from.x, from.y, 8, '#ffffff', 60);
+  }
+
+  // ── 死亡 ──
+  function die() {
+    state = STATE.DEAD;
+    sfxDie();
+
+    const pos = jumpT < 1
+      ? getJumpPos(jumpT)
+      : safePos(safeIndex);
+    spawnParticles(pos.x, pos.y, 45, '#ff3355', 180);
+    shakeAmount = 6;
+    shakeDur = 0.4;
+
+    if (score > best) {
+      best = score;
+      localStorage.setItem('spinSurviveBest', best);
+    }
+  }
+
+  // ── 获取跳跃中小球位置 ──
+  function getJumpPos(t) {
+    const fromAngle = SAFE_ANGLES[jumpFrom];
+    const toAngle = SAFE_ANGLES[jumpTo];
+    // 处理角度环绕
+    let diff = toAngle - fromAngle;
+    if (diff < 0) diff += Math.PI * 2;
+    const curAngle = fromAngle + diff * easeInOutCubic(t);
+    // 弧线向外偏移
+    const arcR = ORBIT_R + 22 * Math.sin(t * Math.PI);
+    return {
+      x: CX + arcR * Math.cos(curAngle),
+      y: CY + arcR * Math.sin(curAngle),
+      angle: curAngle,
+      r: arcR,
+    };
+  }
+
+  function easeInOutCubic(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  // ── 碰撞检测 ──
+  function checkCollision(playerAngle, playerR) {
+    const r = playerR || ORBIT_R;
+    if (r > BLADE_LEN + BALL_R) return false; // 球在刀片触及范围之外
+    for (let i = 0; i < bladeCount; i++) {
+      const ba = normAngle(bladeAngle + i * Math.PI * 2 / bladeCount);
+      if (angleDist(playerAngle, ba) < COLLIDE_ANGLE) return true;
+    }
+    return false;
+  }
+
+  // ── 主循环 ──
+  let lastTime = performance.now();
+
+  function update(dt) {
+    const safeDt = Math.min(dt, 0.1);
+
+    // 刀片旋转（菜单慢速，游戏中常速）
+    if (state === STATE.MENU) {
+      bladeAngle += Math.PI * 0.35 * safeDt;
+    } else if (state === STATE.PLAY) {
+      bladeAngle += bladeSpeed * safeDt;
+    }
+
+    // 粒子/特效/震动在所有状态都更新
+    updateParticles(safeDt);
+    updateFloatingTexts(safeDt);
+    if (shakeDur > 0) { shakeDur -= safeDt; if (shakeDur <= 0) shakeAmount = 0; }
+
+    if (state !== STATE.PLAY) return;
+
+    // 跳跃动画
+    if (jumpT < 1) {
+      jumpT += safeDt / JUMP_DUR;
+      // 跳跃途中碰撞检测
+      const jpos = getJumpPos(Math.min(jumpT, 1));
+      if (checkCollision(jpos.angle, jpos.r)) { die(); return; }
+      if (jumpT >= 1) {
+        jumpT = 1;
+        safeIndex = jumpTo;
+        stayTime = 0; // 每次落地重置停留计时器
+
+        const pos = safePos(safeIndex);
+        const landedAngle = SAFE_ANGLES[safeIndex];
+
+        if (checkCollision(landedAngle)) { die(); return; }
+
+        const dist = angleDist(bladeAngle, landedAngle);
+        if (dist < 0.28) {
+          combo++;
+          score += 2;
+          sfxPerfect();
+          spawnFloatingText(pos.x, pos.y - 20, combo >= 3 ? `PERFECT x${combo}` : 'PERFECT', '#ffdd00');
+          spawnParticles(pos.x, pos.y, 12, '#ffdd00', 80);
+        } else {
+          combo = 0;
+          score++;
+        }
+
+        bladeSpeed = Math.PI * 0.85 + score * 0.025;
+        if (score >= 12 && bladeCount < 2) bladeCount = 2;
+        if (score >= 28 && bladeCount < 3) bladeCount = 3;
+        stayMax = Math.max(1.3, 2.6 - score * 0.04);
+      }
+    }
+
+    // 停留计时器
+    if (jumpT >= 1) {
+      stayTime += safeDt;
+      if (stayTime >= stayMax) { die(); return; }
+      if (stayTime / stayMax > 0.8 && Math.random() < safeDt * 8) sfxWarn();
+      if (checkCollision(SAFE_ANGLES[safeIndex])) { die(); return; }
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+  }
+
+  function updateFloatingTexts(dt) {
+    for (let i = floatingTexts.length - 1; i >= 0; i--) {
+      const t = floatingTexts[i];
+      t.y -= 50 * dt;
+      t.life -= dt;
+      if (t.life <= 0) floatingTexts.splice(i, 1);
+    }
+  }
+
+  // ── 渲染 ──
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 背景
+    ctx.fillStyle = '#0d0d1f';
+    ctx.fillRect(0, 0, LOGIC, LOGIC);
+
+    // 屏幕震动偏移
+    let sx = 0, sy = 0;
+    if (shakeAmount > 0) {
+      sx = (Math.random() - 0.5) * shakeAmount * 2;
+      sy = (Math.random() - 0.5) * shakeAmount * 2;
+    }
+    ctx.translate(sx, sy);
+
+    // 轨道圆（虚线）
+    ctx.beginPath();
+    ctx.arc(CX, CY, ORBIT_R, 0, Math.PI * 2);
+    ctx.strokeStyle = '#ffffff15';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([8, 18]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 轨道圆外发光
+    ctx.beginPath();
+    ctx.arc(CX, CY, ORBIT_R, 0, Math.PI * 2);
+    ctx.strokeStyle = '#ffffff06';
+    ctx.lineWidth = 8;
+    ctx.stroke();
+
+    // 安全区
+    for (let i = 0; i < 4; i++) {
+      const pos = safePos(i);
+      const isActive = (state === STATE.PLAY && i === safeIndex && jumpT >= 1);
+
+      // 安全区外发光
+      const glow = ctx.createRadialGradient(pos.x, pos.y, SAFE_R * 0.3, pos.x, pos.y, SAFE_R * 1.6);
+      if (isActive) {
+        // 停留热度颜色
+        const hotRatio = Math.min(1, stayTime / stayMax);
+        const r = Math.floor(80 + 175 * hotRatio);
+        const g = Math.floor(180 - 160 * hotRatio);
+        const b = Math.floor(255 - 235 * hotRatio);
+        glow.addColorStop(0, `rgba(${r},${g},${b},0.7)`);
+        glow.addColorStop(1, `rgba(${r},${g},${b},0)`);
+      } else {
+        glow.addColorStop(0, 'rgba(255,255,255,0.15)');
+        glow.addColorStop(1, 'rgba(255,255,255,0)');
+      }
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, SAFE_R * 1.6, 0, Math.PI * 2);
+      ctx.fillStyle = glow;
+      ctx.fill();
+
+      // 安全区圆圈
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, SAFE_R, 0, Math.PI * 2);
+      if (isActive) {
+        const hotRatio = Math.min(1, stayTime / stayMax);
+        const r = Math.floor(60 + 195 * hotRatio);
+        const g = Math.floor(200 - 180 * hotRatio);
+        const b = Math.floor(255 - 235 * hotRatio);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.strokeStyle = `rgba(${r},${g},${b},0.8)`;
+      } else {
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+      }
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 刀片
+    for (let i = 0; i < bladeCount; i++) {
+      const ba = bladeAngle + i * Math.PI * 2 / bladeCount;
+      drawBlade(ba);
+    }
+
+    // 刀片中心点
+    ctx.beginPath();
+    ctx.arc(CX, CY, 7, 0, Math.PI * 2);
+    ctx.fillStyle = '#ff3355';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(CX, CY, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    // 小球
+    let ballPos;
+    if (jumpT < 1) {
+      ballPos = getJumpPos(jumpT);
+    } else {
+      ballPos = safePos(safeIndex);
+    }
+
+    // 小球光晕
+    const ballGlow = ctx.createRadialGradient(ballPos.x, ballPos.y, BALL_R * 0.2, ballPos.x, ballPos.y, BALL_R * 3);
+    ballGlow.addColorStop(0, 'rgba(255,255,255,0.9)');
+    ballGlow.addColorStop(0.4, 'rgba(100,220,255,0.4)');
+    ballGlow.addColorStop(1, 'rgba(100,200,255,0)');
+    ctx.beginPath();
+    ctx.arc(ballPos.x, ballPos.y, BALL_R * 3, 0, Math.PI * 2);
+    ctx.fillStyle = ballGlow;
+    ctx.fill();
+
+    // 小球本体
+    ctx.beginPath();
+    ctx.arc(ballPos.x, ballPos.y, BALL_R, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(180,230,255,0.8)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 粒子
+    for (const p of particles) {
+      const alpha = p.life / p.maxLife;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * alpha, 0, Math.PI * 2);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // 浮动文字
+    for (const t of floatingTexts) {
+      const alpha = t.life / t.maxLife;
+      const scale = 1 + (1 - alpha) * 0.5;
+      ctx.save();
+      ctx.translate(t.x, t.y);
+      ctx.scale(scale, scale);
+      ctx.font = 'bold 20px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = t.color;
+      ctx.globalAlpha = alpha;
+      ctx.fillText(t.text, 0, 0);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.translate(-sx, -sy);
+
+    // ── UI ──
+    if (state === STATE.PLAY) {
+      // 分数
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 42px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(score, CX, 48);
+
+      // combo
+      if (combo >= 3) {
+        ctx.fillStyle = '#ffdd00';
+        ctx.font = 'bold 16px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+        ctx.fillText(`COMBO x${combo}`, CX, 74);
+      }
+
+      // 停留计时器条
+      const barW = 120;
+      const barH = 4;
+      const barX = CX - barW / 2;
+      const barY = 82;
+      const ratio = Math.min(1, stayTime / stayMax);
+
+      // 背景条
+      ctx.fillStyle = '#ffffff15';
+      ctx.fillRect(barX, barY, barW, barH);
+
+      // 进度条
+      const barGrad = ctx.createLinearGradient(barX, barY, barX + barW, barY);
+      barGrad.addColorStop(0, '#44ff88');
+      barGrad.addColorStop(0.5, '#ffcc00');
+      barGrad.addColorStop(1, '#ff3355');
+      ctx.fillStyle = barGrad;
+      ctx.fillRect(barX, barY, barW * ratio, barH);
+
+      // 进度条端点发光
+      if (ratio > 0.75) {
+        const px = barX + barW * ratio;
+        ctx.beginPath();
+        ctx.arc(px, barY + barH / 2, 4, 0, Math.PI * 2);
+        ctx.fillStyle = '#ff3355';
+        ctx.fill();
+      }
+    }
+
+    if (state === STATE.MENU) {
+      drawMenu();
+    }
+
+    if (state === STATE.DEAD) {
+      drawDeathScreen();
+    }
+
+    ctx.restore();
+  }
+
+  function drawBlade(angle) {
+    const tipX = CX + BLADE_LEN * Math.cos(angle);
+    const tipY = CY + BLADE_LEN * Math.sin(angle);
+
+    // 刀片主体（从圆心延伸的细长三角/梯形）
+    const perpX = Math.cos(angle + Math.PI / 2);
+    const perpY = Math.sin(angle + Math.PI / 2);
+    const hw = BLADE_W / 2;
+
+    // 刀片发光
+    ctx.beginPath();
+    ctx.moveTo(CX + perpX * hw * 0.3, CY + perpY * hw * 0.3);
+    ctx.lineTo(tipX + perpX * hw, tipY + perpY * hw);
+    ctx.lineTo(tipX - perpX * hw, tipY - perpY * hw);
+    ctx.lineTo(CX - perpX * hw * 0.3, CY - perpY * hw * 0.3);
+    ctx.closePath();
+
+    const bladeGrad = ctx.createLinearGradient(CX, CY, tipX, tipY);
+    bladeGrad.addColorStop(0, 'rgba(255,50,80,0.9)');
+    bladeGrad.addColorStop(0.7, 'rgba(255,20,60,0.5)');
+    bladeGrad.addColorStop(1, 'rgba(255,10,40,0.15)');
+    ctx.fillStyle = bladeGrad;
+    ctx.fill();
+
+    // 刀片中心线（更亮）
+    ctx.beginPath();
+    ctx.moveTo(CX, CY);
+    ctx.lineTo(tipX, tipY);
+    ctx.strokeStyle = 'rgba(255,100,130,0.6)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 刀片尖端
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, 4, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,60,90,0.8)';
+    ctx.fill();
+  }
+
+  function drawMenu() {
+    // 半透明遮罩
+    ctx.fillStyle = 'rgba(10,10,20,0.5)';
+    ctx.fillRect(0, 0, LOGIC, LOGIC);
+
+    // 标题
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 48px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('指尖旋转', CX, CY - 42);
+
+    // 副标题
+    ctx.fillStyle = '#ffffff88';
+    ctx.font = '15px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('点击跳跃 · 躲避刀片 · 不要停留', CX, CY + 2);
+
+    // 最高分
+    if (best > 0) {
+      ctx.fillStyle = '#ffdd00';
+      ctx.font = 'bold 18px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillText(`最高分  ${best}`, CX, CY + 42);
+    }
+
+    // 开始提示
+    const pulse = Math.sin(performance.now() / 800) * 0.3 + 0.7;
+    ctx.fillStyle = `rgba(255,255,255,${pulse})`;
+    ctx.font = 'bold 20px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('点击开始', CX, CY + 82);
+  }
+
+  function drawDeathScreen() {
+    // 半透明遮罩
+    ctx.fillStyle = 'rgba(10,10,20,0.65)';
+    ctx.fillRect(0, 0, LOGIC, LOGIC);
+
+    // Game Over
+    ctx.fillStyle = '#ff3355';
+    ctx.font = 'bold 40px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('游戏结束', CX, CY - 55);
+
+    // 分数
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 56px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText(score, CX, CY - 2);
+
+    // 评价
+    let comment;
+    if (score === 0) comment = '你认真玩了吗？';
+    else if (score <= 2) comment = '再试试看？';
+    else if (score <= 5) comment = '还不错！';
+    else if (score <= 10) comment = '手感越来越好了';
+    else if (score <= 18) comment = '太强了！';
+    else if (score <= 30) comment = '大神级别！';
+    else comment = '你开挂了吧？！';
+    ctx.fillStyle = '#ffffffaa';
+    ctx.font = '17px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText(comment, CX, CY + 28);
+
+    // 最高分
+    if (score >= best && score > 0) {
+      const pulse = Math.sin(performance.now() / 400) * 0.3 + 0.7;
+      ctx.fillStyle = `rgba(255,221,0,${pulse})`;
+      ctx.font = 'bold 18px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillText('🏆 新纪录！', CX, CY + 56);
+    } else if (best > 0) {
+      ctx.fillStyle = '#ffffff55';
+      ctx.font = '14px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillText(`最高分  ${best}`, CX, CY + 56);
+    }
+
+    // 重开提示
+    const pulse = Math.sin(performance.now() / 800) * 0.3 + 0.7;
+    ctx.fillStyle = `rgba(255,255,255,${pulse})`;
+    ctx.font = 'bold 18px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillText('点击重来', CX, CY + 95);
+  }
+
+  // ── 游戏循环 ──
+  function gameLoop(time) {
+    const dt = Math.min((time - lastTime) / 1000, 0.1);
+    lastTime = time;
+
+    update(dt);
+    render();
+
+    requestAnimationFrame(gameLoop);
+  }
+
+  // ── 开始游戏 ──
+  function startGame() {
+    initAudio();
+    state = STATE.PLAY;
+    score = 0;
+    combo = 0;
+    bladeAngle = SAFE_ANGLES[3] + Math.PI / 4 + Math.random() * Math.PI * 1.5;
+    bladeSpeed = Math.PI * 0.85;
+    bladeCount = 1;
+    stayTime = 0;
+    stayMax = 2.6;
+    jumpT = 1;
+    safeIndex = 3; // 从顶部开始
+    particles = [];
+    floatingTexts = [];
+    shakeAmount = 0;
+    shakeDur = 0;
+  }
+
+  // ── 输入处理 ──
+  function handleInput(e) {
+    e.preventDefault();
+    if (state === STATE.MENU) {
+      startGame();
+      return;
+    }
+    if (state === STATE.DEAD) {
+      startGame();
+      return;
+    }
+    jump();
+  }
+
+  canvas.addEventListener('pointerdown', handleInput);
+  canvas.addEventListener('click', (e) => e.preventDefault());
+
+  document.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'KeyJ') {
+      e.preventDefault();
+      handleInput(e);
+    }
+  });
+
+  // 防止移动端滚动
+  document.addEventListener('touchmove', (e) => {
+    if (e.target.closest('#game-wrap')) e.preventDefault();
+  }, { passive: false });
+
+  // ── 初始渲染 ──
+  lastTime = performance.now();
+  // 初始刀片角度随机，让菜单画面有动感
+  bladeAngle = Math.random() * Math.PI * 2;
+  requestAnimationFrame(gameLoop);
+})();
+</script>
+</body>
+</html>
